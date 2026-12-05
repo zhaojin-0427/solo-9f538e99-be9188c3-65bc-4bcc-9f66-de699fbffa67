@@ -94,6 +94,46 @@ class ReportIn(BaseModel):
     note: str | None = Field(default=None, max_length=200)
 
 
+class AmendDelayIn(BaseModel):
+    """把一笔“整道接缝误报干透”的原报工改报为延期。
+
+    延期轮数从**原报工的到期轮**（即原 dry 报工轮次）算起：
+    ``new_due_round = original_due_round + delay_rounds``。
+    新到期轮不得早于最近已领轮 ``L = next_claim_round - 1``，
+    否则返回 409 ``AMEND_DUE_TOO_EARLY`` 并给出至少需要的延期轮数。
+
+    同一笔原报工只能改一次；改报前服务端核对延长占用是否撞上同资源
+    已领票、以及依赖该缝干透的后继缝是否已领开工票。
+    """
+
+    delay_rounds: int = Field(
+        ge=1,
+        le=MAX_DELAY_ROUNDS,
+        description="改报延期轮数（从原到期轮算起，至少 1 轮）",
+        examples=[3],
+    )
+    note: str | None = Field(
+        default=None,
+        max_length=200,
+        description="改报说明，如：整道接缝误报干透，实测未干，改报延期",
+    )
+
+
+class ReportAmendmentIn(BaseModel):
+    """集合式改报入口 ``POST /api/plans/{id}/report-amendments`` 的请求体，
+    与路径式 ``/reports/{report_id}/amend-delay`` 等价。"""
+
+    original_report_id: str = Field(
+        min_length=1,
+        max_length=80,
+        description="原报工号（report_id）；也接受报工序号、原工序票号、"
+        "工序键（如 S2#rack）或接缝 id（取该缝末道干透报工）",
+        examples=["R0004"],
+    )
+    delay_rounds: int = Field(ge=1, le=MAX_DELAY_ROUNDS, description="延期轮数")
+    note: str | None = Field(default=None, max_length=200)
+
+
 class ScenarioRequest(BaseModel):
     key: str
     title: str

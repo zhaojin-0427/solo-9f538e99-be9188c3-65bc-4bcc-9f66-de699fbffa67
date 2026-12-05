@@ -16,9 +16,9 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from .demo import DEMO_SCENARIOS, DEMO_SEAMS
+from .demo import AMEND_DRILLS, DEMO_SCENARIOS, DEMO_SEAMS
 from .errors import ApiError
-from .schemas import PlanCreate, ReportIn
+from .schemas import AmendDelayIn, PlanCreate, ReportAmendmentIn, ReportIn
 from .store import workshop
 
 app = FastAPI(
@@ -28,8 +28,12 @@ app = FastAPI(
         "「先夹 1 轮再转托架」两条路线。创建方案返回限额内逐轮工序、预计完工轮次"
         "与转托次数；执行期按轮领单、到期报干透/延期，延期继续占用原资源并按实况重排，"
         "预测赶不上交工轮次时停止派发新活，在做工序仍可报工。"
+        "若整道接缝被误报干透，可凭原报工号调用改报延期接口：每笔限改一次，"
+        "新到期轮从原到期轮起算且不早于最近已领轮；延长占用撞同资源已领票、"
+        "或依赖该缝干透的后继缝已领开工票时，带冲突票明细退回且原报工继续生效；"
+        "改报成功后原报工与已领票保留并标注被替代，接缝回到在做、重排未领工序并更新停派状态。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -64,10 +68,14 @@ def health() -> dict:
 @app.get(
     "/api/demo/scenarios",
     tags=["demo"],
-    summary="同一组接缝的三组 /docs 试玩请求（零转托 / 赶工 / 转托后延期）",
+    summary="同一组接缝的 /docs 试玩请求（三组原演练 + 误报改报专项演练）",
 )
 def demo_scenarios() -> dict:
-    return {"seams": DEMO_SEAMS, "scenarios": DEMO_SCENARIOS}
+    return {
+        "seams": DEMO_SEAMS,
+        "scenarios": DEMO_SCENARIOS,
+        "amend_drills": AMEND_DRILLS,
+    }
 
 
 @app.post(
@@ -123,3 +131,40 @@ def report(plan_id: str, payload: ReportIn) -> dict:
     """延期时该工序继续占用原夹具/托架并推后到期轮；服务端立即按实况重排，
     返回新的预测完工轮次与停派标志。"""
     return workshop.report_dict(plan_id, payload)
+
+
+@app.post(
+    "/api/plans/{plan_id}/reports/{report_id}/amend-delay",
+    tags=["amendment"],
+    summary="误报干透后凭原报工号改报延期（同一笔限改一次）",
+)
+def amend_report_delay(
+    plan_id: str, report_id: str, payload: AmendDelayIn
+) -> dict:
+    """把一笔“整道接缝误报干透”的原 dry 报工改报为延期。
+
+    - ``report_id`` 为原报工号（如 ``R0004``）；也接受序号、原工序票号、
+      工序键（``S2#rack``）或接缝 id（取该缝末道干透报工）。
+    - 新到期轮 ``= 原到期轮 + delay_rounds``，且不得早于最近已领轮，
+      否则 409 ``AMEND_DUE_TOO_EARLY``。
+    - 延长尾段撞上同一夹具/托架的已领票，或依赖本缝干透的后继缝已领
+      开工票时，返回 409 ``AMEND_CONFLICT`` 与 ``conflicts`` 冲突票明细，
+      **不做任何改动**，原报工继续生效。
+    - 成功后原报工保留并带 ``superseded_by`` 标注，新增一笔
+      ``kind=amend_delay`` 的替代报工；接缝回到 ``in_progress``，
+      服务端重排未领工序并刷新 halted/closed 停派状态。
+    - 与领单并发时，所有状态核对与入账在同一把仓库锁内串行，
+      按先入账的结果核对下一笔。
+    """
+    return workshop.amend_report_dict(plan_id, report_id, payload)
+
+
+@app.post(
+    "/api/plans/{plan_id}/report-amendments",
+    tags=["amendment"],
+    summary="改报延期（集合式入口；body 带 original_report_id，与路径式等价）",
+)
+def create_report_amendment(plan_id: str, payload: ReportAmendmentIn) -> dict:
+    """与 ``POST /api/plans/{plan_id}/reports/{report_id}/amend-delay``
+    完全等价，便于用请求体给出原报工标识的调用方使用。"""
+    return workshop.amend_report_from_body(plan_id, payload)

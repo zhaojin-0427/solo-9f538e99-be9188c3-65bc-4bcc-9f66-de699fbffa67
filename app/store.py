@@ -34,7 +34,7 @@ from .scheduler import (
     solve_schedule,
     validate_seams,
 )
-from .schemas import PlanCreate, ReportIn, SeamIn
+from .schemas import AmendDelayIn, PlanCreate, ReportIn, ReportAmendmentIn, SeamIn
 
 # 接缝运行态
 ST_PENDING = "pending"  # 尚未开工（首道工序未领票）
@@ -345,11 +345,16 @@ class Workshop:
             rt = plan.op_rt[key]
             op = plan.op_by_key[key]
 
+            seq = len(plan.reports) + 1
+            ticket_id = self._ticket_id_at(plan, req.round, op.resource, key)
             report_rec: dict[str, Any] = {
-                "seq": len(plan.reports) + 1,
+                "report_id": f"R{seq:04d}",
+                "seq": seq,
+                "kind": "report",
                 "round": req.round,
                 "seam_id": req.seam_id,
                 "op_key": key,
+                "ticket_id": ticket_id,
                 "resource": op.resource,
                 "phase": op.phase,
                 "result": req.result,
@@ -434,6 +439,364 @@ class Workshop:
                 "next_round_tickets_preview": self._preview_next_round(plan),
             }
 
+    # ------------------------------------------------------------ 误报改报延期
+    def amend_report(
+        self,
+        plan_id: str,
+        report_ref: str,
+        delay_rounds: int,
+        note: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """把一笔“整道接缝误报干透”的 dry 报工改报为延期。
+
+        全程在 ``self._lock`` 内完成“核对冲突 → 入账改报 → 重排/状态刷新”，
+        与并发的领单调用按锁的先入账顺序串行化：后到的一笔看到的是先入账
+        事务提交后的状态并据此核对。
+        """
+        with self._lock:
+            plan = self.get_plan(plan_id)
+            rep = self._resolve_report(plan, report_ref)
+            if rep is None:
+                raise ApiError(
+                    404,
+                    "REPORT_NOT_FOUND",
+                    f"找不到原报工记录: {report_ref}",
+                    extra={"report_ref": report_ref},
+                )
+
+            if rep.get("kind") == "amend_delay" or rep.get("amends"):
+                raise ApiError(
+                    409,
+                    "REPORT_NOT_AMENDABLE",
+                    "改报记录本身不能再改；只能对一笔原始 dry 报工改报一次",
+                    extra={"report_id": rep.get("report_id")},
+                )
+            if rep.get("result") != "dry":
+                raise ApiError(
+                    409,
+                    "REPORT_NOT_AMENDABLE",
+                    f"原报工 {rep.get('report_id')} 是 {rep.get('result')} 报工，"
+                    "只有「整道接缝误报干透」的 dry 报工才能改报延期",
+                    extra={"report_id": rep.get("report_id"), "result": rep.get("result")},
+                )
+
+            key = rep["op_key"]
+            rt = plan.op_rt.get(key)
+            if rt is None or rt.seam_id != rep["seam_id"]:  # pragma: no cover
+                raise ApiError(409, "REPORT_NOT_AMENDABLE", "原报工对应的工序不存在")
+
+            # 只有接缝末道工序的 dry 才意味着“整道接缝干透”
+            last_key = self._seam_last_op_key(plan, rep["seam_id"])
+            if key != last_key:
+                raise ApiError(
+                    409,
+                    "REPORT_NOT_AMENDABLE",
+                    f"报工 {rep.get('report_id')} 对应工序 {key} 不是接缝 "
+                    f"{rep['seam_id']} 的末道工序（末道为 {last_key}）；"
+                    "只有整道接缝的干透报工可凭原报工号改报",
+                    extra={
+                        "report_id": rep.get("report_id"),
+                        "op_key": key,
+                        "seam_last_op_key": last_key,
+                    },
+                )
+
+            if rep.get("superseded_by"):
+                raise ApiError(
+                    409,
+                    "REPORT_ALREADY_AMENDED",
+                    f"原报工 {rep['report_id']} 已被 {rep['superseded_by']} 替代，"
+                    "同一笔报工只能改一次",
+                    extra={
+                        "report_id": rep["report_id"],
+                        "amendment_report_id": rep["superseded_by"],
+                    },
+                )
+
+            # 延期从原到期轮（原 dry 报工轮次）算起；新到期轮不得早于最近已领轮
+            original_due = int(rep.get("completed_round") or rep["round"])
+            latest_claimed = plan.next_claim_round - 1
+            new_due = original_due + delay_rounds
+            if new_due < latest_claimed:
+                min_delay = max(1, latest_claimed - original_due)
+                raise ApiError(
+                    409,
+                    "AMEND_DUE_TOO_EARLY",
+                    f"新到期轮 {new_due} 早于最近已领轮 {latest_claimed}；"
+                    f"延期从原到期轮 {original_due} 算起，delay_rounds 至少为 {min_delay}",
+                    extra={
+                        "original_due_round": original_due,
+                        "latest_claimed_round": latest_claimed,
+                        "new_due_round": new_due,
+                        "min_delay_rounds": min_delay,
+                    },
+                )
+
+            # 两类冲突核对：任一冲突即整体退回，不改任何状态（原报工继续生效）
+            conflicts = self._scan_amendment_conflicts(plan, key, original_due, new_due)
+            if conflicts:
+                raise ApiError(
+                    409,
+                    "AMEND_CONFLICT",
+                    "改报延期的延长占用与已领票冲突，已退回；原报工继续生效",
+                    extra={
+                        "original_report_id": rep["report_id"],
+                        "op_key": key,
+                        "seam_id": rep["seam_id"],
+                        "resource": rt.resource,
+                        "original_due_round": original_due,
+                        "new_due_round": new_due,
+                        "latest_claimed_round": latest_claimed,
+                        "conflicts": conflicts,
+                        "conflict_ticket_ids": [
+                            c["ticket_id"] for c in conflicts if c.get("ticket_id")
+                        ],
+                    },
+                )
+
+            # ---- 核对通过：入账改报（锁内原子完成；并发领单按先入账顺序核对）----
+            amend_seq = len(plan.reports) + 1
+            amend_id = f"R{amend_seq:04d}"
+            now = _now()
+            amendment_rec: dict[str, Any] = {
+                "report_id": amend_id,
+                "seq": amend_seq,
+                "kind": "amend_delay",
+                "amends": rep["report_id"],
+                "round": original_due,
+                "seam_id": rep["seam_id"],
+                "op_key": key,
+                "ticket_id": rep.get("ticket_id"),
+                "resource": rt.resource,
+                "phase": rt.phase,
+                "result": "delay",
+                "delay_rounds": delay_rounds,
+                "original_due_round": original_due,
+                "new_due_round": new_due,
+                "latest_claimed_round": latest_claimed,
+                "note": note,
+                "at": now,
+            }
+            # 保留原报工并注明被哪一笔替代（原字段一律不动）
+            rep["superseded_by"] = amend_id
+            rep["superseded_at"] = now
+            rep["annotation"] = (
+                f"原报工已被改报延期记录 {amend_id} 替代；原报工保留留痕，"
+                "作为该接缝误报事件的历史凭证继续可查"
+            )
+
+            # 接缝回到在做状态，末道工序重新占用原资源直到新到期轮，恢复到期报工
+            rt.status = "active"
+            rt.done_round = None
+            rt.end = new_due
+            rt.delay_rounds += delay_rounds
+            plan.seam_state[rep["seam_id"]] = ST_ACTIVE
+            plan.due_registry.setdefault(new_due, set()).add(key)
+
+            plan.reports.append(amendment_rec)
+            plan.add_event(
+                "report_amended",
+                round=original_due,
+                original_report_id=rep["report_id"],
+                amendment_report_id=amend_id,
+                seam_id=rep["seam_id"],
+                op_key=key,
+                resource=rt.resource,
+                phase=rt.phase,
+                delay_rounds=delay_rounds,
+                original_due_round=original_due,
+                new_due_round=new_due,
+                latest_claimed_round=latest_claimed,
+            )
+
+            # 按实况重排未领工序并刷新停派/关闭状态
+            self._reschedule(plan)
+            self._refresh_status(plan, original_due, action="amendment")
+
+            return {
+                "accepted": True,
+                "amendment": amendment_rec,
+                "original_report": rep,
+                "plan_id": plan.id,
+                "status": plan.status,
+                "halted": plan.status in (PS_HALTED, PS_CLOSED),
+                "halt_round": plan.halt_round,
+                "halt_reason": plan.halt_reason,
+                "forecast_finish_round": plan.forecast_finish_round,
+                "deadline_round": plan.req.deadline_round,
+                "transfers_done": plan.transfers_done,
+                "seam_states": dict(plan.seam_state),
+                "next_claim_round": plan.next_claim_round,
+                "latest_claimed_round": latest_claimed,
+                "original_due_round": original_due,
+                "new_due_round": new_due,
+                "delay_rounds": delay_rounds,
+                "conflicts": [],
+                "schedule_version": plan.schedule_version,
+                "next_round_tickets_preview": self._preview_next_round(plan),
+            }
+
+    def amend_report_dict(
+        self, plan_id: str, report_id: str, payload: AmendDelayIn
+    ) -> dict[str, Any]:
+        return self.amend_report(
+            plan_id, report_id, payload.delay_rounds, payload.note
+        )
+
+    def amend_report_from_body(
+        self, plan_id: str, payload: ReportAmendmentIn
+    ) -> dict[str, Any]:
+        return self.amend_report(
+            plan_id,
+            payload.original_report_id,
+            payload.delay_rounds,
+            payload.note,
+        )
+
+    def _resolve_report(self, plan: Plan, ref: str) -> Optional[dict[str, Any]]:
+        """把调用方给出的原报工标识解析为报工记录。
+
+        接受：报工号 ``R0004``、序号 ``4``、原工序票号（快照 ticket_id）、
+        工序键（``S2#rack``，取该工序最后一笔 dry）、接缝 id（取该缝末道
+        工序的 dry 报工）。
+        """
+        ref = (ref or "").strip()
+        if not ref:
+            return None
+        for rec in plan.reports:
+            if rec.get("report_id") == ref:
+                return rec
+        if ref.isdigit():
+            seq = int(ref)
+            for rec in plan.reports:
+                if rec.get("seq") == seq:
+                    return rec
+        for rec in plan.reports:
+            if rec.get("ticket_id") and rec["ticket_id"] == ref:
+                return rec
+        dry_for_op = [
+            r
+            for r in plan.reports
+            if r.get("op_key") == ref
+            and r.get("result") == "dry"
+            and r.get("kind") != "amend_delay"
+        ]
+        if dry_for_op:
+            return dry_for_op[-1]
+        if ref in {s.id for s in plan.req.seams}:
+            last_key = self._seam_last_op_key(plan, ref)
+            for rec in reversed(plan.reports):
+                if (
+                    rec.get("seam_id") == ref
+                    and rec.get("op_key") == last_key
+                    and rec.get("result") == "dry"
+                    and rec.get("kind") != "amend_delay"
+                ):
+                    return rec
+        return None
+
+    def _seam_last_op_key(self, plan: Plan, seam_id: str) -> str:
+        return f"{seam_id}#rack" if plan.routing.get(seam_id) == TRANSFER else f"{seam_id}#keep"
+
+    def _ticket_id_at(
+        self, plan: Plan, r: int, resource: str, key: str
+    ) -> Optional[str]:
+        snap = plan.claimed_rounds.get(r)
+        if not snap:
+            return None
+        ticket = snap.get(resource)
+        if ticket and ticket.get("op_key") == key:
+            return ticket.get("ticket_id")
+        return None
+
+    def _scan_amendment_conflicts(
+        self,
+        plan: Plan,
+        key: str,
+        original_due: int,
+        new_due: int,
+    ) -> list[dict[str, Any]]:
+        """核对改报延期的两类冲突，返回冲突票明细列表（空列表表示通过）。"""
+        rt = plan.op_rt[key]
+        resource = rt.resource
+        seam_id = rt.seam_id
+        resource_cn = "定位夹" if resource == CLAMP else "养护托架"
+        conflicts: list[dict[str, Any]] = []
+
+        # 冲突一：延长尾段 [原到期+1, 新到期] 内，已领轮快照中同一资源上
+        # 属于其他工序的票。未领轮次没有票（new_due >= 最近已领轮已校验）。
+        for r in range(original_due + 1, new_due + 1):
+            snap = plan.claimed_rounds.get(r)
+            if snap is None:
+                continue
+            ticket = snap.get(resource)
+            if ticket and ticket.get("op_key") != key:
+                conflicts.append(
+                    {
+                        "kind": "resource_collision",
+                        "resource": resource,
+                        "resource_name": resource_cn,
+                        "round": r,
+                        "ticket_id": ticket.get("ticket_id"),
+                        "op_key": ticket.get("op_key"),
+                        "seam_id": ticket.get("seam_id"),
+                        "seam_name": ticket.get("seam_name"),
+                        "phase": ticket.get("phase"),
+                        "ticket_kind": ticket.get("kind"),
+                        "start_round": ticket.get("start_round"),
+                        "due_round": ticket.get("due_round"),
+                        "message": (
+                            f"改报后 {seam_id} 的{resource_cn}续占第 "
+                            f"{original_due + 1}–{new_due} 轮，第 {r} 轮该资源"
+                            f"已有已领票 {ticket.get('ticket_id')}（"
+                            f"{ticket.get('seam_id')} {ticket.get('phase')}，"
+                            f"到期第 {ticket.get('due_round')} 轮），占用相撞"
+                        ),
+                    }
+                )
+
+        # 冲突二：直接以本缝为前置（依赖本缝干透）的后继缝，其首道工序的
+        # 开工票（kind=new 的 keep/clamp_set 票）已经入账。
+        dependents = [
+            s.id for s in plan.req.seams if seam_id in list(s.predecessors)
+        ]
+        for sid in dependents:
+            first_key = (
+                f"{sid}#keep" if plan.routing.get(sid) == KEEP else f"{sid}#set"
+            )
+            for r in sorted(plan.claimed_rounds):
+                snap = plan.claimed_rounds[r]
+                for res in (CLAMP, RACK):
+                    ticket = snap.get(res)
+                    if (
+                        ticket
+                        and ticket.get("seam_id") == sid
+                        and ticket.get("op_key") == first_key
+                        and ticket.get("kind") == "new"
+                    ):
+                        conflicts.append(
+                            {
+                                "kind": "successor_started",
+                                "resource": res,
+                                "round": r,
+                                "successor_seam_id": sid,
+                                "ticket_id": ticket.get("ticket_id"),
+                                "op_key": ticket.get("op_key"),
+                                "seam_id": sid,
+                                "seam_name": ticket.get("seam_name"),
+                                "phase": ticket.get("phase"),
+                                "ticket_kind": ticket.get("kind"),
+                                "start_round": ticket.get("start_round"),
+                                "due_round": ticket.get("due_round"),
+                                "message": (
+                                    f"后继缝 {sid} 依赖 {seam_id} 干透，但其开工票 "
+                                    f"{ticket.get('ticket_id')}（{ticket.get('phase')}，"
+                                    f"第 {r} 轮领取）已入账，改报将使该开工前提失效"
+                                ),
+                            }
+                        )
+        return conflicts
+
     # ------------------------------------------------------------------ 重排
     def _reschedule(self, plan: Plan) -> None:
         fixed: dict[str, tuple[int, int]] = {}
@@ -469,6 +832,15 @@ class Workshop:
         plan.forecast_finish_round = max(makespan, done_max)
 
     def _update_status_after_report(self, plan: Plan, round_no: int) -> None:
+        self._refresh_status(plan, round_no, action="report")
+
+    def _refresh_status(self, plan: Plan, round_no: int, *, action: str) -> None:
+        """按当前 seam/op 状态刷新方案状态机。
+
+        ``action="report"`` 为普通到期报工；``action="amendment"`` 为误报
+        干透后的改报延期（目标缝会从 dry 回到 in_progress，可能把已完成/
+        已关闭的方案重新拉回运行/停派）。
+        """
         all_dry = all(st == ST_DRY for st in plan.seam_state.values())
         if all_dry:
             plan.status = PS_COMPLETED
@@ -487,21 +859,39 @@ class Workshop:
                 )
             return
 
+        # 改报把一条已报干透的缝拉回在做：若方案曾走到 completed，先回到运行态。
+        if action == "amendment" and plan.status == PS_COMPLETED:
+            plan.status = PS_RUNNING
+            plan.add_event(
+                "plan_reopened",
+                round=round_no,
+                reason="原 dry 报工被改报为延期，该接缝回到在做状态",
+            )
+
         if plan.forecast_finish_round > plan.req.deadline_round:
             if plan.status not in (PS_HALTED, PS_CLOSED):
                 plan.status = PS_HALTED
                 plan.halt_round = round_no
-                plan.halt_reason = (
-                    f"第 {round_no} 轮报工后按实况重排，预计第 "
-                    f"{plan.forecast_finish_round} 轮完工，晚于交工轮次 "
-                    f"{plan.req.deadline_round}；停止派发未开工接缝的新活，在做工序继续报工"
-                )
+                if action == "amendment":
+                    plan.halt_reason = (
+                        f"第 {round_no} 轮原报工改报延期后按实况重排，预计第 "
+                        f"{plan.forecast_finish_round} 轮完工，晚于交工轮次 "
+                        f"{plan.req.deadline_round}；停止派发未开工接缝的新活，"
+                        f"在做工序继续报工"
+                    )
+                else:
+                    plan.halt_reason = (
+                        f"第 {round_no} 轮报工后按实况重排，预计第 "
+                        f"{plan.forecast_finish_round} 轮完工，晚于交工轮次 "
+                        f"{plan.req.deadline_round}；停止派发未开工接缝的新活，在做工序继续报工"
+                    )
                 plan.add_event(
                     "halt",
                     round=round_no,
                     reason=plan.halt_reason,
                     forecast_finish_round=plan.forecast_finish_round,
                     deadline_round=plan.req.deadline_round,
+                    trigger="report_amendment" if action == "amendment" else "report",
                 )
             elif plan.status == PS_HALTED and plan.halt_reason:
                 # 预测进一步变化时刷新原因中的预测轮次
@@ -510,8 +900,9 @@ class Workshop:
                     f"晚于交工轮次 {plan.req.deadline_round}；停派新活、在做继续"
                 )
 
-        # halted 后，已开工的缝全部收尾 => 方案关闭（未开工缝不再派）
-        if plan.status == PS_HALTED:
+        # halted/closed 后，已开工的缝全部收尾 => 方案关闭（未开工缝不再派）；
+        # 改报把已收尾的缝重新打开时，closed 退回 halted。
+        if plan.status in (PS_HALTED, PS_CLOSED):
             wip_remaining = False
             for sid, st in plan.seam_state.items():
                 if st == ST_PENDING:
@@ -523,13 +914,21 @@ class Workshop:
                 if wip_remaining:
                     break
             if not wip_remaining:
-                plan.status = PS_CLOSED
+                if plan.status != PS_CLOSED:
+                    plan.status = PS_CLOSED
+                    plan.add_event(
+                        "plan_closed_halted",
+                        round=round_no,
+                        undispatched_seams=[
+                            sid for sid, st in plan.seam_state.items() if st == ST_PENDING
+                        ],
+                    )
+            elif plan.status == PS_CLOSED:
+                plan.status = PS_HALTED
                 plan.add_event(
-                    "plan_closed_halted",
+                    "plan_reopened_from_closed",
                     round=round_no,
-                    undispatched_seams=[
-                        sid for sid, st in plan.seam_state.items() if st == ST_PENDING
-                    ],
+                    reason="改报延期使已收尾接缝重新在做，方案恢复停派运行态",
                 )
 
     # ------------------------------------------------------------------ 辅助
@@ -688,6 +1087,9 @@ class Workshop:
             "next_claim_round": plan.next_claim_round,
             "events": plan.events,
             "reports": plan.reports,
+            "report_amendments": [
+                r for r in plan.reports if r.get("kind") == "amend_delay"
+            ],
             "schedule_version": plan.schedule_version,
         }
 
